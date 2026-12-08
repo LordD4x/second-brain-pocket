@@ -1,6 +1,10 @@
 #include "HomeActivity.h"
 
 #include <Bitmap.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include "activities/network/WifiSelectionActivity.h"
+#include "activities/util/KeyboardEntryActivity.h"
 #include <Epub.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
@@ -27,24 +31,70 @@
 #include "fontIds.h"
 
 namespace {
-// Offline UI smoke test. No network access or agent execution.
+// Read-only LAN connectivity test; no credentials or agent data are transmitted.
 class SecondBrainActivity final : public Activity {
   int selected = 0;
   bool detail = false;
   ButtonNavigator navigator;
+  std::string host;
+  std::string status = "Gateway non collegato";
   static constexpr const char* entries[] = {"I miei agenti", "Conversazioni", "Notifiche", "Comando vocale", "Connessione gateway"};
+
+  void probe() {
+    if (WiFi.status() != WL_CONNECTED) { status = "Wi-Fi non collegato"; requestUpdate(); return; }
+    IPAddress ip;
+    if (!ip.fromString(host.c_str()) || ip.toString() != String(host.c_str()) ||
+        !(ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
+          (ip[0] == 192 && ip[1] == 168))) {
+      status = "Inserire IP privato del PC"; requestUpdate(); return;
+    }
+    WiFiClient client;
+    HTTPClient http;
+    http.setConnectTimeout(2500);
+    http.setTimeout(2500);
+    const String url = String("http://") + ip.toString() + ":8765/health";
+    if (!http.begin(client, url)) { status = "Errore connessione"; requestUpdate(); return; }
+    const int code = http.GET();
+    status = code == 200 ? "Gateway raggiungibile" : "Gateway non raggiungibile";
+    http.end();
+    requestUpdate();
+  }
+
+  void enterHost() {
+    auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, "IP del PC", host, 15, InputType::Text);
+    if (!keyboard) { status = "Memoria insufficiente"; requestUpdate(); return; }
+    startActivityForResult(std::move(keyboard), [this](const ActivityResult& result) {
+      if (!result.isCancelled) {
+        if (const auto* value = std::get_if<KeyboardResult>(&result.data)) { host = value->text; probe(); }
+      }
+    });
+  }
+
+  void connectGateway() {
+    if (WiFi.status() == WL_CONNECTED) { enterHost(); return; }
+    auto wifi = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput, true);
+    if (!wifi) { status = "Memoria insufficiente"; requestUpdate(); return; }
+    startActivityForResult(std::move(wifi), [this](const ActivityResult& result) {
+      if (!result.isCancelled && WiFi.status() == WL_CONNECTED) { enterHost(); }
+      else { status = "Wi-Fi non collegato"; requestUpdate(); }
+    });
+  }
+
  public:
   SecondBrainActivity(GfxRenderer& r, MappedInputManager& m) : Activity("SecondBrain", r, m) {}
   void onEnter() override { Activity::onEnter(); requestUpdate(); }
+  void onExit() override { WiFi.mode(WIFI_OFF); Activity::onExit(); }
   void loop() override {
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-      if (detail) { detail = false; requestUpdate(); } else { finish(); }
+      if (detail) { WiFi.mode(WIFI_OFF); status = "Gateway non collegato"; detail = false; requestUpdate(); } else { finish(); }
       return;
     }
     if (!detail) {
       navigator.onNext([this] { selected = ButtonNavigator::nextIndex(selected, 5); requestUpdate(); });
       navigator.onPrevious([this] { selected = ButtonNavigator::previousIndex(selected, 5); requestUpdate(); });
       if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) { detail = true; requestUpdate(); }
+    } else if (selected == 4 && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      connectGateway();
     }
   }
   void render(RenderLock&&) override {
@@ -52,7 +102,7 @@ class SecondBrainActivity final : public Activity {
     const auto w = renderer.getScreenWidth();
     const auto h = renderer.getScreenHeight();
     renderer.clearScreen();
-    GUI.drawHeader(renderer, Rect{0, metrics.topPadding, w, metrics.headerHeight}, "Secondo Cervello", nullptr, false);
+    GUI.drawHeader(renderer, Rect{0, metrics.topPadding, w, metrics.headerHeight}, "Secondo Cervello 0.2", nullptr, false);
     const int top = metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;
     const Rect area{0, top, w, h - top - metrics.buttonHintsHeight};
     if (!detail) {
@@ -60,10 +110,13 @@ class SecondBrainActivity final : public Activity {
         [](int i) { return std::string(entries[i]); }, [](int) { return Book; });
     } else {
       GUI.drawButtonMenu(renderer, area, 3, 0,
-        [this](int i) { return std::string(i == 0 ? entries[selected] : i == 1 ? "Modalita demo offline" : "Gateway non collegato"); },
-        [](int) { return Book; });
+        [this](int i) {
+          if (i == 0) return std::string(entries[selected]);
+          if (selected == 4) return i == 1 ? std::string("Seleziona per test IP") : status;
+          return std::string(i == 1 ? "Modalita demo offline" : "Agenti non collegati");
+        }, [](int) { return Book; });
     }
-    const auto labels = mappedInput.mapLabels("Indietro", detail ? "" : "Seleziona", detail ? "" : "Su", detail ? "" : "Giu");
+    const auto labels = mappedInput.mapLabels("Indietro", !detail || selected == 4 ? "Seleziona" : "", detail ? "" : "Su", detail ? "" : "Giu");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
     renderer.displayBuffer(HalDisplay::FAST_REFRESH);
   }
