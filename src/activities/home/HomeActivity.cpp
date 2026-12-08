@@ -26,8 +26,52 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 
+namespace {
+// Offline UI smoke test. No network access or agent execution.
+class SecondBrainActivity final : public Activity {
+  int selected = 0;
+  bool detail = false;
+  ButtonNavigator navigator;
+  static constexpr const char* entries[] = {"I miei agenti", "Conversazioni", "Notifiche", "Comando vocale", "Connessione gateway"};
+ public:
+  SecondBrainActivity(GfxRenderer& r, MappedInputManager& m) : Activity("SecondBrain", r, m) {}
+  void onEnter() override { Activity::onEnter(); requestUpdate(); }
+  void loop() override {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      if (detail) { detail = false; requestUpdate(); } else { finish(); }
+      return;
+    }
+    if (!detail) {
+      navigator.onNext([this] { selected = ButtonNavigator::nextIndex(selected, 5); requestUpdate(); });
+      navigator.onPrevious([this] { selected = ButtonNavigator::previousIndex(selected, 5); requestUpdate(); });
+      if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) { detail = true; requestUpdate(); }
+    }
+  }
+  void render(RenderLock&&) override {
+    const auto& metrics = UITheme::getInstance().getMetrics();
+    const auto w = renderer.getScreenWidth();
+    const auto h = renderer.getScreenHeight();
+    renderer.clearScreen();
+    GUI.drawHeader(renderer, Rect{0, metrics.topPadding, w, metrics.headerHeight}, "Secondo Cervello", nullptr, false);
+    const int top = metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;
+    const Rect area{0, top, w, h - top - metrics.buttonHintsHeight};
+    if (!detail) {
+      GUI.drawButtonMenu(renderer, area, 5, selected,
+        [](int i) { return std::string(entries[i]); }, [](int) { return Book; });
+    } else {
+      GUI.drawButtonMenu(renderer, area, 3, 0,
+        [this](int i) { return std::string(i == 0 ? entries[selected] : i == 1 ? "Modalita demo offline" : "Gateway non collegato"); },
+        [](int) { return Book; });
+    }
+    const auto labels = mappedInput.mapLabels("Indietro", detail ? "" : "Seleziona", detail ? "" : "Su", detail ? "" : "Giu");
+    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  }
+};
+}  // namespace
+
 int HomeActivity::getMenuItemCount() const {
-  int count = 4;  // File Browser, Library, File transfer, Settings
+  int count = coverGridUi ? 4 : 5;  // Add Secondo Cervello only to classic home
   if (!recentBooks.empty()) {
     count += recentBooks.size();
   }
@@ -311,6 +355,11 @@ void HomeActivity::loop() {
       return;
     }
     const int menuIndex = selectorIndex - static_cast<int>(recentBooks.size());
+    if (!coverGridUi && menuIndex == (hasLibrarySlot() ? 5 : 4)) {
+      auto pocket = makeUniqueNoThrow<SecondBrainActivity>(renderer, mappedInput);
+      if (pocket) startActivityForResult(std::move(pocket), [](auto&&) {});
+      return;
+    }
     switch (indexToMenuItem(menuIndex, hasLibrarySlot())) {
       case HomeMenuItem::FILE_BROWSER:
         onFileBrowserOpen();
@@ -532,6 +581,9 @@ void HomeActivity::render(RenderLock&&) {
     menuItems.insert(menuItems.begin() + 2, hasPlugins ? tr(STR_PLUGINS) : tr(STR_OPDS_BROWSER));
     menuIcons.insert(menuIcons.begin() + 2, Plugins);
   }
+
+  menuItems.push_back("Secondo Cervello");
+  menuIcons.push_back(Book);
 
   if (metrics.homeContinueReadingInMenu && !recentBooks.empty()) {
     // Insert Continue Reading at the top if enabled in theme
