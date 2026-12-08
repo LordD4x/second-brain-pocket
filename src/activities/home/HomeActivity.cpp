@@ -37,6 +37,10 @@ class SecondBrainActivity final : public Activity {
   bool detail = false;
   ButtonNavigator navigator;
   std::string host;
+  std::string token;
+  std::vector<std::string> agents;
+  int agentIndex = 0;
+  bool agentDetail = false;
   std::string status = "Gateway non collegato";
   static constexpr const char* entries[] = {"I miei agenti", "Conversazioni", "Notifiche", "Comando vocale", "Connessione gateway"};
 
@@ -58,6 +62,57 @@ class SecondBrainActivity final : public Activity {
     status = code == 200 ? "Gateway raggiungibile" : "Gateway non raggiungibile";
     http.end();
     requestUpdate();
+  }
+
+  void fetchAgents() {
+    agents.clear();
+    agentIndex = 0;
+    agentDetail = false;
+    if (WiFi.status() != WL_CONNECTED) { status = "Collegare il gateway"; requestUpdate(); return; }
+    IPAddress ip;
+    if (!ip.fromString(host.c_str()) || ip.toString() != String(host.c_str()) ||
+        !(ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
+          (ip[0] == 192 && ip[1] == 168))) {
+      status = "IP privato non valido"; requestUpdate(); return;
+    }
+    WiFiClient client;
+    HTTPClient http;
+    http.setConnectTimeout(2500);
+    http.setTimeout(2500);
+    if (!http.begin(client, String("http://") + ip.toString() + ":8765/agents")) {
+      status = "Errore connessione"; requestUpdate(); return;
+    }
+    http.addHeader("Authorization", String("Bearer ") + token.c_str());
+    const int code = http.GET();
+    if (code == 200 && http.getSize() > 0 && http.getSize() <= 1024) {
+      String body = http.getString();
+      if (body.length() == static_cast<unsigned>(http.getSize())) {
+        int start = 0;
+        while (start < static_cast<int>(body.length()) && agents.size() < 24) {
+          int end = body.indexOf('\n', start);
+          if (end < 0) end = body.length();
+          String name = body.substring(start, end);
+          name.trim();
+          if (name.length() > 0 && name.length() <= 40) agents.emplace_back(name.c_str());
+          start = end + 1;
+        }
+      }
+      status = agents.empty() ? "Elenco non valido" : "Agenti disponibili";
+    } else {
+      status = code == 401 ? "Token non valido" : "Elenco non disponibile";
+    }
+    http.end();
+    requestUpdate();
+  }
+
+  void enterToken() {
+    auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, "Token gateway", "", 64, InputType::Password);
+    if (!keyboard) { status = "Memoria insufficiente"; requestUpdate(); return; }
+    startActivityForResult(std::move(keyboard), [this](const ActivityResult& result) {
+      if (!result.isCancelled) {
+        if (const auto* value = std::get_if<KeyboardResult>(&result.data)) { token = value->text; fetchAgents(); }
+      }
+    });
   }
 
   void enterHost() {
@@ -86,7 +141,7 @@ class SecondBrainActivity final : public Activity {
   void onExit() override { WiFi.mode(WIFI_OFF); Activity::onExit(); }
   void loop() override {
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-      if (detail) { WiFi.mode(WIFI_OFF); status = "Gateway non collegato"; detail = false; requestUpdate(); } else { finish(); }
+      if (agentDetail) { agentDetail = false; requestUpdate(); } else if (detail) { detail = false; requestUpdate(); } else { finish(); }
       return;
     }
     if (!detail) {
@@ -95,6 +150,14 @@ class SecondBrainActivity final : public Activity {
       if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) { detail = true; requestUpdate(); }
     } else if (selected == 4 && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
       connectGateway();
+    } else if (selected == 0 && !agentDetail) {
+      if (!agents.empty()) {
+        navigator.onNext([this] { agentIndex = ButtonNavigator::nextIndex(agentIndex, static_cast<int>(agents.size())); requestUpdate(); });
+        navigator.onPrevious([this] { agentIndex = ButtonNavigator::previousIndex(agentIndex, static_cast<int>(agents.size())); requestUpdate(); });
+      }
+      if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+        if (agents.empty()) enterToken(); else { agentDetail = true; requestUpdate(); }
+      }
     }
   }
   void render(RenderLock&&) override {
@@ -102,21 +165,28 @@ class SecondBrainActivity final : public Activity {
     const auto w = renderer.getScreenWidth();
     const auto h = renderer.getScreenHeight();
     renderer.clearScreen();
-    GUI.drawHeader(renderer, Rect{0, metrics.topPadding, w, metrics.headerHeight}, "Secondo Cervello 0.2", nullptr, false);
+    GUI.drawHeader(renderer, Rect{0, metrics.topPadding, w, metrics.headerHeight}, "Secondo Cervello 0.3", nullptr, false);
     const int top = metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;
     const Rect area{0, top, w, h - top - metrics.buttonHintsHeight};
     if (!detail) {
       GUI.drawButtonMenu(renderer, area, 5, selected,
         [](int i) { return std::string(entries[i]); }, [](int) { return Book; });
+    } else if (selected == 0 && !agents.empty()) {
+      if (agentDetail) {
+        GUI.drawButtonMenu(renderer, area, 2, 0, [this](int i) { return i == 0 ? agents[agentIndex] : std::string("Comandi non ancora attivi"); }, [](int) { return Book; });
+      } else {
+        GUI.drawButtonMenu(renderer, area, static_cast<int>(agents.size()), agentIndex, [this](int i) { return agents[i]; }, [](int) { return Book; });
+      }
     } else {
       GUI.drawButtonMenu(renderer, area, 3, 0,
         [this](int i) {
           if (i == 0) return std::string(entries[selected]);
+          if (selected == 0) return i == 1 ? std::string("Seleziona per caricare") : status;
           if (selected == 4) return i == 1 ? std::string("Seleziona per test IP") : status;
           return std::string(i == 1 ? "Modalita demo offline" : "Agenti non collegati");
         }, [](int) { return Book; });
     }
-    const auto labels = mappedInput.mapLabels("Indietro", !detail || selected == 4 ? "Seleziona" : "", detail ? "" : "Su", detail ? "" : "Giu");
+    const auto labels = mappedInput.mapLabels("Indietro", !detail || selected == 4 || (selected == 0 && !agentDetail) ? "Seleziona" : "", !detail || (selected == 0 && !agentDetail) ? "Su" : "", !detail || (selected == 0 && !agentDetail) ? "Giu" : "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
     renderer.displayBuffer(HalDisplay::FAST_REFRESH);
   }
