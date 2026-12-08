@@ -2,7 +2,7 @@ name: Second Brain Pocket X4
 
 on:
   push:
-    branches: [second-brain-v0.2.0]
+    branches: [second-brain-v0.3.0]
   workflow_dispatch:
 
 permissions:
@@ -82,14 +82,14 @@ jobs:
       - name: Prepare firmware artifact
         run: |
           mkdir -p dist
-          cp .pio/build/gh_release/firmware.bin dist/SecondBrainPocket-v0.2.0-X4.bin
+          cp .pio/build/gh_release/firmware.bin dist/SecondBrainPocket-v0.3.0-X4.bin
           cd dist
-          sha256sum SecondBrainPocket-v0.2.0-X4.bin > SHA256SUMS.txt
+          sha256sum SecondBrainPocket-v0.3.0-X4.bin > SHA256SUMS.txt
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v6
         with:
-          name: SecondBrainPocket-v0.2.0-X4
+          name: SecondBrainPocket-v0.3.0-X4
           path: dist/
           if-no-files-found: error
 
