@@ -42,6 +42,15 @@ class SecondBrainActivity final : public Activity {
   ButtonNavigator navigator;
   std::string host, token, job, status = "Configurare gateway";
   uint16_t port = 8765;
+  uint32_t jobStarted = 0, lastPoll = 0;
+  int connectionChoice = 0;
+  static constexpr int replyFont = NOTOSANS_12_FONT_ID;
+  int replyRows() const {
+    const auto& m = UITheme::getInstance().getMetrics();
+    const int top = m.topPadding + m.headerHeight + m.verticalSpacing;
+    return std::max(1, (renderer.getScreenHeight() - top - m.buttonHintsHeight - 48) / std::max(1, renderer.getLineHeight(replyFont)+5));
+  }
+  std::string elapsed() const { return "In elaborazione: " + std::to_string((millis()-jobStarted)/1000) + " s"; }
   static constexpr const char* configPath = "/secondbrain.txt";
   std::vector<std::string> agents, lines;
   static constexpr const char* entries[] = {"I miei agenti", "Conversazioni", "Notifiche", "Comando vocale", "Connessione gateway"};
@@ -246,30 +255,42 @@ class SecondBrainActivity final : public Activity {
     if (question.empty() || !job.empty()) return;
     std::string answer;
     if (rpc("ask\n" + agents[agentIndex] + "\n" + question, answer)) {
-      if (answer.rfind("JOB\n",0) == 0) { job = answer.substr(4); status = "In elaborazione: Seleziona"; }
+      if (answer.rfind("JOB\n",0) == 0) { job = answer.substr(4); jobStarted = lastPoll = millis(); status = elapsed(); }
       else status = answer;
     }
     requestUpdate();
   }
   void poll() {
+    lastPoll = millis();
     std::string answer;
     if (!rpc("poll\n"+job, answer)) { requestUpdate(); return; }
-    if (answer == "WAIT") { status = "In elaborazione: Seleziona"; requestUpdate(); return; }
+    if (answer == "WAIT") { status = elapsed(); requestUpdate(); return; }
     job.clear();
     if (answer.rfind("DONE\n",0) != 0) { status = answer; requestUpdate(); return; }
     lines.clear(); page = 0;
-    std::string line;
-    // Conservative UTF-8 wrapping, never break inside a codepoint.
-    int chars = 0;
-    for (size_t i = 5; i < answer.size();) {
-      unsigned char c = answer[i];
-      size_t n = c < 128 ? 1 : (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : 4;
-      n = std::min(n, answer.size()-i);
-      if (c == '\n' || chars >= 24) { lines.push_back(line); line.clear(); chars = 0; }
-      if (c != '\n') { line += answer.substr(i,n); ++chars; }
-      i += n;
+    std::string body = answer.substr(5);
+    // Keep paragraphs; strip simple Markdown emphasis and inline-code delimiters.
+    for (const std::string marker : {"**", "__", "`"}) {
+      size_t pos = 0;
+      while ((pos = body.find(marker,pos)) != std::string::npos) body.erase(pos,marker.size());
     }
-    if (!line.empty()) lines.push_back(line);
+    const int width = renderer.getScreenWidth()-32;
+    size_t start = 0;
+    while (start < body.size()) {
+      size_t end = body.find('\n',start);
+      if (end == std::string::npos) end = body.size();
+      auto paragraph = body.substr(start,end-start);
+      if (!paragraph.empty() && paragraph.back() == '\r') paragraph.pop_back();
+      if (paragraph.rfind("### ",0)==0) paragraph.erase(0,4);
+      else if (paragraph.rfind("## ",0)==0) paragraph.erase(0,3);
+      else if (paragraph.rfind("# ",0)==0) paragraph.erase(0,2);
+      if (paragraph.empty()) lines.emplace_back("");
+      else {
+        auto wrapped = renderer.wrappedText(replyFont,paragraph.c_str(),width,1000);
+        lines.insert(lines.end(),wrapped.begin(),wrapped.end());
+      }
+      start = end+1;
+    }
     if (lines.empty()) lines.push_back("Nessuna risposta");
     showingReply = true; status = "Risposta ricevuta"; requestUpdate();
   }
@@ -300,6 +321,7 @@ class SecondBrainActivity final : public Activity {
   void onExit() override { WiFi.mode(WIFI_OFF); Activity::onExit(); }
   bool preventAutoSleep() override { return !job.empty(); }
   void loop() override {
+    if (!job.empty() && millis()-lastPoll >= 3000) { poll(); return; }
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
       if (showingReply) showingReply = false;
       else if (agentDetail) { if (!job.empty()) return; agentDetail = false; }
@@ -311,10 +333,15 @@ class SecondBrainActivity final : public Activity {
     if (!detail) {
       navigator.onNext([this] { selected = ButtonNavigator::nextIndex(selected,5); requestUpdate(); });
       navigator.onPrevious([this] { selected = ButtonNavigator::previousIndex(selected,5); requestUpdate(); });
-      if (confirm) { detail = true; requestUpdate(); if (selected == 0 && agents.empty()) connectGateway(false); }
-    } else if (selected == 4 && confirm) connectGateway(true);
+      if (confirm) { detail = true; connectionChoice = 0; requestUpdate(); if ((selected == 0 && agents.empty()) || selected == 4) connectGateway(false); }
+    } else if (selected == 4) {
+      navigator.onNext([this] { connectionChoice = ButtonNavigator::nextIndex(connectionChoice,2); requestUpdate(); });
+      navigator.onPrevious([this] { connectionChoice = ButtonNavigator::previousIndex(connectionChoice,2); requestUpdate(); });
+      if (confirm) connectGateway(connectionChoice == 1);
+    }
     else if (selected == 0 && showingReply) {
-      const int pages = (static_cast<int>(lines.size())+5)/6;
+      const int rows = replyRows();
+      const int pages = (static_cast<int>(lines.size())+rows-1)/rows;
       navigator.onNext([this,pages] { page = ButtonNavigator::nextIndex(page,pages); requestUpdate(); });
       navigator.onPrevious([this,pages] { page = ButtonNavigator::previousIndex(page,pages); requestUpdate(); });
     } else if (selected == 0 && agentDetail) {
@@ -339,17 +366,22 @@ class SecondBrainActivity final : public Activity {
     const auto& metrics = UITheme::getInstance().getMetrics();
     const auto w = renderer.getScreenWidth(), h = renderer.getScreenHeight();
     renderer.clearScreen();
-    const std::string header = agentDetail && !agents.empty() ? agents[agentIndex] : "Secondo Cervello 0.4.1";
+    const std::string header = agentDetail && !agents.empty() ? agents[agentIndex] : "Secondo Cervello 0.4.2";
     GUI.drawHeader(renderer, Rect{0,metrics.topPadding,w,metrics.headerHeight},header.c_str(),nullptr,false);
     const int top = metrics.topPadding+metrics.headerHeight+metrics.verticalSpacing;
     const Rect area{0,top,w,h-top-metrics.buttonHintsHeight};
     auto icon = [](int) { return Book; };
     if (!detail) GUI.drawButtonMenu(renderer,area,5,selected,[](int i){return std::string(entries[i]);},icon);
     else if (showingReply) {
-      int count = std::min(6,static_cast<int>(lines.size())-page*6);
-      GUI.drawButtonMenu(renderer,area,count,0,[this](int i){return lines[page*6+i];},icon);
-    } else if (agentDetail && !job.empty()) GUI.drawButtonMenu(renderer,area,2,0,[this](int i){return i == 0 ? status : std::string("Seleziona per aggiornare");},icon);
+      const int rows = replyRows();
+      const int count = std::min(rows,static_cast<int>(lines.size())-page*rows);
+      const int step = std::max(1,renderer.getLineHeight(replyFont)+5);
+      for (int i=0;i<count;++i) renderer.drawText(replyFont,16,top+8+i*step,lines[page*rows+i].c_str());
+      const auto indicator = "Pagina " + std::to_string(page+1) + "/" + std::to_string((lines.size()+rows-1)/rows);
+      renderer.drawCenteredText(UI_10_FONT_ID,h-metrics.buttonHintsHeight-25,indicator.c_str());
+    } else if (agentDetail && !job.empty()) GUI.drawButtonMenu(renderer,area,2,0,[this](int i){return i == 0 ? status : std::string("Aggiornamento automatico");},icon);
     else if (agentDetail) GUI.drawButtonMenu(renderer,area,4,commandIndex,[this](int i){return i < 3 ? std::string(commands[i]) : status;},icon);
+    else if (selected == 4) GUI.drawButtonMenu(renderer,area,2,connectionChoice,[this](int i){return i == 0 ? "Verifica: " + status : std::string("Riconfigura IP e token");},icon);
     else if (selected == 0 && !agents.empty()) GUI.drawButtonMenu(renderer,area,static_cast<int>(agents.size()),agentIndex,[this](int i){return agents[i];},icon);
     else GUI.drawButtonMenu(renderer,area,3,0,[this](int i){return i == 0 ? std::string(entries[selected]) : i == 1 ? status : std::string(selected == 0 || selected == 4 ? "Seleziona" : "Non ancora attivo");},icon);
     const auto labels = mappedInput.mapLabels("Indietro","Seleziona","Su","Giu");
