@@ -3,6 +3,9 @@
 #include <Bitmap.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
+#include <Preferences.h>
+#include <mbedtls/gcm.h>
+#include <mbedtls/md.h>
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include <Epub.h>
@@ -31,163 +34,232 @@
 #include "fontIds.h"
 
 namespace {
-// Read-only LAN connectivity test; no credentials or agent data are transmitted.
+// Encrypted application RPC. No plaintext token or agent content on the LAN.
 class SecondBrainActivity final : public Activity {
-  int selected = 0;
-  bool detail = false;
+  int selected = 0, agentIndex = 0, page = 0, commandIndex = 0;
+  bool detail = false, agentDetail = false, showingReply = false;
   ButtonNavigator navigator;
-  std::string host;
-  std::string token;
-  std::vector<std::string> agents;
-  int agentIndex = 0;
-  bool agentDetail = false;
-  std::string status = "Gateway non collegato";
+  std::string host, token, job, status = "Configurare gateway";
+  std::vector<std::string> agents, lines;
   static constexpr const char* entries[] = {"I miei agenti", "Conversazioni", "Notifiche", "Comando vocale", "Connessione gateway"};
-
-  void probe() {
-    if (WiFi.status() != WL_CONNECTED) { status = "Wi-Fi non collegato"; requestUpdate(); return; }
-    IPAddress ip;
-    if (!ip.fromString(host.c_str()) || ip.toString() != String(host.c_str()) ||
-        !(ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
-          (ip[0] == 192 && ip[1] == 168))) {
-      status = "Inserire IP privato del PC"; requestUpdate(); return;
+  static constexpr const char* commands[] = {"Scrivi domanda", "Riepilogo attività", "Prossime priorità"};
+  static std::string hex(const unsigned char* data, size_t n) {
+    const char* digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) { out += digits[data[i] >> 4]; out += digits[data[i] & 15]; }
+    return out;
+  }
+  static bool unhex(const std::string& in, std::vector<unsigned char>& out) {
+    if (in.size() % 2) return false;
+    auto digit = [](char c) { return c >= '0' && c <= '9' ? c-'0' : c >= 'a' && c <= 'f' ? c-'a'+10 : c >= 'A' && c <= 'F' ? c-'A'+10 : -1; };
+    out.clear();
+    for (size_t i = 0; i < in.size(); i += 2) {
+      int a = digit(in[i]), b = digit(in[i+1]);
+      if (a < 0 || b < 0) return false;
+      out.push_back(static_cast<unsigned char>(a*16+b));
     }
+    return true;
+  }
+  bool crypt(bool decrypt, const std::vector<unsigned char>& nonce, const std::vector<unsigned char>& in,
+             std::vector<unsigned char>& out) {
+    const std::string material = std::string(decrypt ? "pocket4-tx:" : "pocket4-rx:") + token;
+    const std::string aad = decrypt ? "pocket4-response" : "pocket4-request";
+    unsigned char key[32];
+    if (mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
+        reinterpret_cast<const unsigned char*>(material.data()), material.size(), key) != 0) return false;
+    mbedtls_gcm_context ctx;
+    mbedtls_gcm_init(&ctx);
+    int rc = mbedtls_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 256);
+    if (!rc) {
+      if (decrypt && in.size() >= 16) {
+        out.resize(in.size()-16);
+        rc = mbedtls_gcm_auth_decrypt(&ctx, out.size(), nonce.data(), nonce.size(),
+          reinterpret_cast<const unsigned char*>(aad.data()), aad.size(), in.data()+out.size(), 16, in.data(), out.data());
+      } else if (!decrypt) {
+        out.resize(in.size()+16);
+        rc = mbedtls_gcm_crypt_and_tag(&ctx, MBEDTLS_GCM_ENCRYPT, in.size(), nonce.data(), nonce.size(),
+          reinterpret_cast<const unsigned char*>(aad.data()), aad.size(), in.data(), out.data(), 16, out.data()+in.size());
+      } else rc = -1;
+    }
+    mbedtls_gcm_free(&ctx);
+    return rc == 0;
+  }
+  bool rpc(const std::string& query, std::string& answer) {
+    IPAddress ip;
+    std::vector<unsigned char> check;
+    if (WiFi.status() != WL_CONNECTED || !ip.fromString(host.c_str()) || ip.toString() != String(host.c_str()) ||
+        !(ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) || (ip[0] == 192 && ip[1] == 168)) ||
+        token.size() != 32 || !unhex(token, check)) { status = "Verificare Wi-Fi, IP e token"; return false; }
     WiFiClient client;
     HTTPClient http;
-    http.setConnectTimeout(2500);
-    http.setTimeout(2500);
-    const String url = String("http://") + ip.toString() + ":8765/health";
-    if (!http.begin(client, url)) { status = "Errore connessione"; requestUpdate(); return; }
-    const int code = http.GET();
-    status = code == 200 ? "Gateway raggiungibile" : "Gateway non raggiungibile";
+    const String base = String("http://") + ip.toString() + ":8765";
+    http.setConnectTimeout(2500); http.setTimeout(3000);
+    if (!http.begin(client, base + "/challenge")) { status = "Gateway non raggiungibile"; return false; }
+    int code = http.GET();
+    std::string challenge;
+    if (code == 200 && http.getSize() == 24) challenge = http.getString().c_str();
     http.end();
-    requestUpdate();
+    std::vector<unsigned char> nonce, encrypted, decoded;
+    if (!unhex(challenge, nonce) || nonce.size() != 12 ||
+        !crypt(false, nonce, std::vector<unsigned char>(query.begin(), query.end()), encrypted)) {
+      status = "Challenge non valido"; return false;
+    }
+    const std::string payload = challenge + hex(encrypted.data(), encrypted.size());
+    if (!http.begin(client, base + "/rpc")) { status = "Errore RPC"; return false; }
+    http.addHeader("Content-Type", "text/plain");
+    code = http.POST(String(payload.c_str()));
+    std::string body;
+    if (code == 200 && http.getSize() >= 32 && http.getSize() <= 8000) body = http.getString().c_str();
+    http.end();
+    if (!unhex(body, encrypted) || !crypt(true, nonce, encrypted, decoded)) {
+      status = "Autenticazione fallita"; return false;
+    }
+    answer.assign(decoded.begin(), decoded.end());
+    return true;
   }
-
+  void save() {
+    Preferences prefs;
+    if (prefs.begin("pocket4", false)) { prefs.putString("host", host.c_str()); prefs.putString("token", token.c_str()); prefs.end(); }
+  }
   void fetchAgents() {
-    agents.clear();
-    agentIndex = 0;
-    agentDetail = false;
-    if (WiFi.status() != WL_CONNECTED) { status = "Collegare il gateway"; requestUpdate(); return; }
-    IPAddress ip;
-    if (!ip.fromString(host.c_str()) || ip.toString() != String(host.c_str()) ||
-        !(ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
-          (ip[0] == 192 && ip[1] == 168))) {
-      status = "IP privato non valido"; requestUpdate(); return;
-    }
-    WiFiClient client;
-    HTTPClient http;
-    http.setConnectTimeout(2500);
-    http.setTimeout(2500);
-    if (!http.begin(client, String("http://") + ip.toString() + ":8765/agents")) {
-      status = "Errore connessione"; requestUpdate(); return;
-    }
-    http.addHeader("Authorization", String("Bearer ") + token.c_str());
-    const int code = http.GET();
-    if (code == 200 && http.getSize() > 0 && http.getSize() <= 1024) {
-      String body = http.getString();
-      if (body.length() == static_cast<unsigned>(http.getSize())) {
-        int start = 0;
-        while (start < static_cast<int>(body.length()) && agents.size() < 24) {
-          int end = body.indexOf('\n', start);
-          if (end < 0) end = body.length();
-          String name = body.substring(start, end);
-          name.trim();
-          if (name.length() > 0 && name.length() <= 40) agents.emplace_back(name.c_str());
-          start = end + 1;
-        }
+    std::string answer;
+    agents.clear(); agentIndex = 0;
+    if (rpc("agents", answer) && answer.rfind("ERR ", 0) != 0) {
+      size_t start = 0;
+      while (start < answer.size() && agents.size() < 24) {
+        size_t end = answer.find('\n', start);
+        if (end == std::string::npos) end = answer.size();
+        if (end > start && end-start <= 40) agents.push_back(answer.substr(start,end-start));
+        start = end+1;
       }
-      status = agents.empty() ? "Elenco non valido" : "Agenti disponibili";
-    } else {
-      status = code == 401 ? "Token non valido" : "Elenco non disponibile";
+      status = agents.empty() ? "Elenco vuoto" : "Gateway autenticato";
+      if (!agents.empty()) save();
     }
-    http.end();
     requestUpdate();
   }
-
   void enterToken() {
-    auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, "Token gateway", "", 64, InputType::Password);
-    if (!keyboard) { status = "Memoria insufficiente"; requestUpdate(); return; }
+    auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, "Token gateway", "", 32, InputType::Password);
+    if (!keyboard) return;
     startActivityForResult(std::move(keyboard), [this](const ActivityResult& result) {
-      if (!result.isCancelled) {
-        if (const auto* value = std::get_if<KeyboardResult>(&result.data)) { token = value->text; fetchAgents(); }
-      }
+      if (!result.isCancelled) if (const auto* v = std::get_if<KeyboardResult>(&result.data)) { token = v->text; fetchAgents(); }
     });
   }
-
   void enterHost() {
     auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, "IP del PC", host, 15, InputType::Text);
-    if (!keyboard) { status = "Memoria insufficiente"; requestUpdate(); return; }
+    if (!keyboard) return;
     startActivityForResult(std::move(keyboard), [this](const ActivityResult& result) {
-      if (!result.isCancelled) {
-        if (const auto* value = std::get_if<KeyboardResult>(&result.data)) { host = value->text; probe(); }
-      }
+      if (!result.isCancelled) if (const auto* v = std::get_if<KeyboardResult>(&result.data)) { host = v->text; enterToken(); }
     });
   }
-
-  void connectGateway() {
-    if (WiFi.status() == WL_CONNECTED) { enterHost(); return; }
+  void connectGateway(bool configure) {
+    auto next = [this, configure]() {
+      if (configure || host.empty() || token.empty()) enterHost(); else fetchAgents();
+    };
+    if (WiFi.status() == WL_CONNECTED) { next(); return; }
     auto wifi = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput, true);
-    if (!wifi) { status = "Memoria insufficiente"; requestUpdate(); return; }
-    startActivityForResult(std::move(wifi), [this](const ActivityResult& result) {
-      if (!result.isCancelled && WiFi.status() == WL_CONNECTED) { enterHost(); }
+    if (!wifi) return;
+    startActivityForResult(std::move(wifi), [this, next](const ActivityResult& result) {
+      if (!result.isCancelled && WiFi.status() == WL_CONNECTED) next();
       else { status = "Wi-Fi non collegato"; requestUpdate(); }
     });
   }
-
+  void ask(const std::string& question) {
+    if (question.empty() || !job.empty()) return;
+    std::string answer;
+    if (rpc("ask\n" + agents[agentIndex] + "\n" + question, answer)) {
+      if (answer.rfind("JOB\n",0) == 0) { job = answer.substr(4); status = "In elaborazione: Seleziona"; }
+      else status = answer;
+    }
+    requestUpdate();
+  }
+  void poll() {
+    std::string answer;
+    if (!rpc("poll\n"+job, answer)) { requestUpdate(); return; }
+    if (answer == "WAIT") { status = "In elaborazione: Seleziona"; requestUpdate(); return; }
+    job.clear();
+    if (answer.rfind("DONE\n",0) != 0) { status = answer; requestUpdate(); return; }
+    lines.clear(); page = 0;
+    std::string line;
+    // Conservative UTF-8 wrapping, never break inside a codepoint.
+    int chars = 0;
+    for (size_t i = 5; i < answer.size();) {
+      unsigned char c = answer[i];
+      size_t n = c < 128 ? 1 : (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : 4;
+      n = std::min(n, answer.size()-i);
+      if (c == '\n' || chars >= 24) { lines.push_back(line); line.clear(); chars = 0; }
+      if (c != '\n') { line += answer.substr(i,n); ++chars; }
+      i += n;
+    }
+    if (!line.empty()) lines.push_back(line);
+    if (lines.empty()) lines.push_back("Nessuna risposta");
+    showingReply = true; status = "Risposta ricevuta"; requestUpdate();
+  }
  public:
   SecondBrainActivity(GfxRenderer& r, MappedInputManager& m) : Activity("SecondBrain", r, m) {}
-  void onEnter() override { Activity::onEnter(); requestUpdate(); }
+  void onEnter() override {
+    Activity::onEnter();
+    Preferences prefs;
+    if (prefs.begin("pocket4", true)) { host = prefs.getString("host","").c_str(); token = prefs.getString("token","").c_str(); prefs.end(); }
+    requestUpdate();
+  }
   void onExit() override { WiFi.mode(WIFI_OFF); Activity::onExit(); }
+  bool preventAutoSleep() override { return !job.empty(); }
   void loop() override {
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-      if (agentDetail) { agentDetail = false; requestUpdate(); } else if (detail) { detail = false; requestUpdate(); } else { finish(); }
-      return;
+      if (showingReply) showingReply = false;
+      else if (agentDetail) { if (!job.empty()) return; agentDetail = false; }
+      else if (detail) detail = false;
+      else { finish(); return; }
+      requestUpdate(); return;
     }
+    const bool confirm = mappedInput.wasReleased(MappedInputManager::Button::Confirm);
     if (!detail) {
-      navigator.onNext([this] { selected = ButtonNavigator::nextIndex(selected, 5); requestUpdate(); });
-      navigator.onPrevious([this] { selected = ButtonNavigator::previousIndex(selected, 5); requestUpdate(); });
-      if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) { detail = true; requestUpdate(); }
-    } else if (selected == 4 && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-      connectGateway();
-    } else if (selected == 0 && !agentDetail) {
-      if (!agents.empty()) {
-        navigator.onNext([this] { agentIndex = ButtonNavigator::nextIndex(agentIndex, static_cast<int>(agents.size())); requestUpdate(); });
-        navigator.onPrevious([this] { agentIndex = ButtonNavigator::previousIndex(agentIndex, static_cast<int>(agents.size())); requestUpdate(); });
+      navigator.onNext([this] { selected = ButtonNavigator::nextIndex(selected,5); requestUpdate(); });
+      navigator.onPrevious([this] { selected = ButtonNavigator::previousIndex(selected,5); requestUpdate(); });
+      if (confirm) { detail = true; requestUpdate(); if (selected == 0 && agents.empty()) connectGateway(false); }
+    } else if (selected == 4 && confirm) connectGateway(true);
+    else if (selected == 0 && showingReply) {
+      const int pages = (static_cast<int>(lines.size())+5)/6;
+      navigator.onNext([this,pages] { page = ButtonNavigator::nextIndex(page,pages); requestUpdate(); });
+      navigator.onPrevious([this,pages] { page = ButtonNavigator::previousIndex(page,pages); requestUpdate(); });
+    } else if (selected == 0 && agentDetail) {
+      if (!job.empty()) { if (confirm) poll(); return; }
+      navigator.onNext([this] { commandIndex = ButtonNavigator::nextIndex(commandIndex,3); requestUpdate(); });
+      navigator.onPrevious([this] { commandIndex = ButtonNavigator::previousIndex(commandIndex,3); requestUpdate(); });
+      if (confirm && commandIndex != 0) ask(commandIndex == 1 ? "Riassumi le attività note." : "Quali sono le prossime priorità note?");
+      else if (confirm) {
+        auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer,mappedInput,"Domanda","",200,InputType::Text);
+        if (keyboard) startActivityForResult(std::move(keyboard),[this](const ActivityResult& result) {
+          if (!result.isCancelled) if (const auto* v = std::get_if<KeyboardResult>(&result.data)) ask(v->text);
+        });
       }
-      if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-        if (agents.empty()) enterToken(); else { agentDetail = true; requestUpdate(); }
-      }
+    } else if (selected == 0) {
+      if (agents.empty()) { if (confirm) connectGateway(false); return; }
+      navigator.onNext([this] { agentIndex = ButtonNavigator::nextIndex(agentIndex,static_cast<int>(agents.size())); requestUpdate(); });
+      navigator.onPrevious([this] { agentIndex = ButtonNavigator::previousIndex(agentIndex,static_cast<int>(agents.size())); requestUpdate(); });
+      if (confirm) { agentDetail = true; commandIndex = 0; status = "Seleziona comando"; requestUpdate(); }
     }
   }
   void render(RenderLock&&) override {
     const auto& metrics = UITheme::getInstance().getMetrics();
-    const auto w = renderer.getScreenWidth();
-    const auto h = renderer.getScreenHeight();
+    const auto w = renderer.getScreenWidth(), h = renderer.getScreenHeight();
     renderer.clearScreen();
-    GUI.drawHeader(renderer, Rect{0, metrics.topPadding, w, metrics.headerHeight}, "Secondo Cervello 0.3", nullptr, false);
-    const int top = metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;
-    const Rect area{0, top, w, h - top - metrics.buttonHintsHeight};
-    if (!detail) {
-      GUI.drawButtonMenu(renderer, area, 5, selected,
-        [](int i) { return std::string(entries[i]); }, [](int) { return Book; });
-    } else if (selected == 0 && !agents.empty()) {
-      if (agentDetail) {
-        GUI.drawButtonMenu(renderer, area, 2, 0, [this](int i) { return i == 0 ? agents[agentIndex] : std::string("Comandi non ancora attivi"); }, [](int) { return Book; });
-      } else {
-        GUI.drawButtonMenu(renderer, area, static_cast<int>(agents.size()), agentIndex, [this](int i) { return agents[i]; }, [](int) { return Book; });
-      }
-    } else {
-      GUI.drawButtonMenu(renderer, area, 3, 0,
-        [this](int i) {
-          if (i == 0) return std::string(entries[selected]);
-          if (selected == 0) return i == 1 ? std::string("Seleziona per caricare") : status;
-          if (selected == 4) return i == 1 ? std::string("Seleziona per test IP") : status;
-          return std::string(i == 1 ? "Modalita demo offline" : "Agenti non collegati");
-        }, [](int) { return Book; });
-    }
-    const auto labels = mappedInput.mapLabels("Indietro", !detail || selected == 4 || (selected == 0 && !agentDetail) ? "Seleziona" : "", !detail || (selected == 0 && !agentDetail) ? "Su" : "", !detail || (selected == 0 && !agentDetail) ? "Giu" : "");
-    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    const std::string header = agentDetail && !agents.empty() ? agents[agentIndex] : "Secondo Cervello 0.4";
+    GUI.drawHeader(renderer, Rect{0,metrics.topPadding,w,metrics.headerHeight},header.c_str(),nullptr,false);
+    const int top = metrics.topPadding+metrics.headerHeight+metrics.verticalSpacing;
+    const Rect area{0,top,w,h-top-metrics.buttonHintsHeight};
+    auto icon = [](int) { return Book; };
+    if (!detail) GUI.drawButtonMenu(renderer,area,5,selected,[](int i){return std::string(entries[i]);},icon);
+    else if (showingReply) {
+      int count = std::min(6,static_cast<int>(lines.size())-page*6);
+      GUI.drawButtonMenu(renderer,area,count,0,[this](int i){return lines[page*6+i];},icon);
+    } else if (agentDetail && !job.empty()) GUI.drawButtonMenu(renderer,area,2,0,[this](int i){return i == 0 ? status : std::string("Seleziona per aggiornare");},icon);
+    else if (agentDetail) GUI.drawButtonMenu(renderer,area,4,commandIndex,[this](int i){return i < 3 ? std::string(commands[i]) : status;},icon);
+    else if (selected == 0 && !agents.empty()) GUI.drawButtonMenu(renderer,area,static_cast<int>(agents.size()),agentIndex,[this](int i){return agents[i];},icon);
+    else GUI.drawButtonMenu(renderer,area,3,0,[this](int i){return i == 0 ? std::string(entries[selected]) : i == 1 ? status : std::string(selected == 0 || selected == 4 ? "Seleziona" : "Non ancora attivo");},icon);
+    const auto labels = mappedInput.mapLabels("Indietro","Seleziona","Su","Giu");
+    GUI.drawButtonHints(renderer,labels.btn1,labels.btn2,labels.btn3,labels.btn4);
     renderer.displayBuffer(HalDisplay::FAST_REFRESH);
   }
 };
