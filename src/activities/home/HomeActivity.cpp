@@ -41,6 +41,8 @@ class SecondBrainActivity final : public Activity {
   bool detail = false, agentDetail = false, showingReply = false;
   ButtonNavigator navigator;
   std::string host, token, job, status = "Configurare gateway";
+  uint16_t port = 8765;
+  static constexpr const char* configPath = "/secondbrain.txt";
   std::vector<std::string> agents, lines;
   static constexpr const char* entries[] = {"I miei agenti", "Conversazioni", "Notifiche", "Comando vocale", "Connessione gateway"};
   static constexpr const char* commands[] = {"Scrivi domanda", "Riepilogo attività", "Prossime priorità"};
@@ -95,7 +97,7 @@ class SecondBrainActivity final : public Activity {
         token.size() != 32 || !unhex(token, check)) { status = "Verificare Wi-Fi, IP e token"; return false; }
     WiFiClient client;
     HTTPClient http;
-    const String base = String("http://") + ip.toString() + ":8765";
+    const String base = String("http://") + ip.toString() + ":" + String(port);
     http.setConnectTimeout(2500); http.setTimeout(3000);
     if (!http.begin(client, base + "/challenge")) { status = "Gateway non raggiungibile"; return false; }
     int code = http.GET();
@@ -121,9 +123,81 @@ class SecondBrainActivity final : public Activity {
     answer.assign(decoded.begin(), decoded.end());
     return true;
   }
-  void save() {
+  // One NVS entry keeps IP, port and token together across interrupted writes.
+  std::string packedConfig() const {
+    return host + "\n" + std::to_string(port) + "\n" + token;
+  }
+  bool validate(const std::string& h, const std::string& p, const std::string& t, uint16_t& parsedPort) {
+    IPAddress ip;
+    std::vector<unsigned char> check;
+    if (!ip.fromString(h.c_str()) || ip.toString() != String(h.c_str()) ||
+        !(ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) || (ip[0] == 192 && ip[1] == 168)) ||
+        t.size() != 32 || !unhex(t, check) || p.empty() || p.size() > 5) return false;
+    unsigned int n = 0;
+    for (char c : p) { if (c < '0' || c > '9') return false; n = n*10 + c-'0'; }
+    if (n == 0 || n > 65535) return false;
+    parsedPort = static_cast<uint16_t>(n);
+    return true;
+  }
+  bool save() {
     Preferences prefs;
-    if (prefs.begin("pocket4", false)) { prefs.putString("host", host.c_str()); prefs.putString("token", token.c_str()); prefs.end(); }
+    if (!prefs.begin("pocket4", false)) return false;
+    const auto packed = packedConfig();
+    bool ok = prefs.putString("config", packed.c_str()) == packed.size();
+    prefs.end();
+    if (!ok || !prefs.begin("pocket4", true)) return false;
+    ok = prefs.getString("config", "") == String(packed.c_str());
+    prefs.end();
+    return ok;
+  }
+  static std::string trim(const std::string& value) {
+    auto first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "";
+    return value.substr(first, value.find_last_not_of(" \t\r\n")-first+1);
+  }
+  bool parseConfig(std::string raw, std::string& h, uint16_t& p, std::string& t) {
+    if (raw.rfind("\xef\xbb\xbf",0) == 0) raw.erase(0,3);
+    std::string portText;
+    bool header = false, gotHost = false, gotPort = false, gotToken = false;
+    size_t start = 0;
+    while (start < raw.size()) {
+      size_t end = raw.find('\n',start);
+      if (end == std::string::npos) end = raw.size();
+      auto line = trim(raw.substr(start,end-start));
+      start = end+1;
+      if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+      if (!header) { if (line != "[GATEWAY]") return false; header = true; continue; }
+      const auto eq = line.find('=');
+      if (eq == std::string::npos) return false;
+      auto k = trim(line.substr(0,eq)), v = trim(line.substr(eq+1));
+      if (k == "IP" && !gotHost) { h = v; gotHost = true; }
+      else if (k == "PORT" && !gotPort) { portText = v; gotPort = true; }
+      else if (k == "TOKEN" && !gotToken) { t = v; gotToken = true; }
+      else return false;
+    }
+    return header && gotHost && gotToken && validate(h,gotPort ? portText : "8765",t,p);
+  }
+  void importConfig() {
+    std::string raw, h, t, answer;
+    uint16_t p = 8765;
+    if (!Storage.readFileToString("POCKET",configPath,512,raw) || !parseConfig(raw,h,p,t)) {
+      status = "TXT non valido: conservato"; requestUpdate(); return;
+    }
+    const auto oldHost = host, oldToken = token;
+    const auto oldPort = port;
+    host = h; token = t; port = p;
+    if (!rpc("health",answer) || answer != "OK" || !save()) {
+      host = oldHost; token = oldToken; port = oldPort;
+      status = "Import fallito: TXT conservato"; requestUpdate(); return;
+    }
+    agents.clear(); agentIndex = 0;
+    // Delete only the same file that was authenticated and persisted.
+    std::string current;
+    bool removed = Storage.readFileToString("POCKET",configPath,512,current) && current == raw &&
+                   Storage.remove(configPath) && !Storage.exists(configPath);
+    fetchAgents();
+    status = removed ? "Config importata: TXT rimosso" : "Config salvata: rimuovere TXT";
+    requestUpdate();
   }
   void fetchAgents() {
     std::string answer;
@@ -137,7 +211,7 @@ class SecondBrainActivity final : public Activity {
         start = end+1;
       }
       status = agents.empty() ? "Elenco vuoto" : "Gateway autenticato";
-      if (!agents.empty()) save();
+      if (!agents.empty() && !save()) status = "Config non salvata";
     }
     requestUpdate();
   }
@@ -157,6 +231,7 @@ class SecondBrainActivity final : public Activity {
   }
   void connectGateway(bool configure) {
     auto next = [this, configure]() {
+      if (Storage.exists(configPath)) { importConfig(); return; }
       if (configure || host.empty() || token.empty()) enterHost(); else fetchAgents();
     };
     if (WiFi.status() == WL_CONNECTED) { next(); return; }
@@ -203,7 +278,23 @@ class SecondBrainActivity final : public Activity {
   void onEnter() override {
     Activity::onEnter();
     Preferences prefs;
-    if (prefs.begin("pocket4", true)) { host = prefs.getString("host","").c_str(); token = prefs.getString("token","").c_str(); prefs.end(); }
+    if (prefs.begin("pocket4", true)) {
+      const std::string packed = prefs.getString("config","").c_str();
+      const auto a = packed.find('\n');
+      const auto b = a == std::string::npos ? a : packed.find('\n',a+1);
+      uint16_t p = 8765;
+      if (a != std::string::npos && b != std::string::npos &&
+          validate(packed.substr(0,a),packed.substr(a+1,b-a-1),packed.substr(b+1),p)) {
+        host = packed.substr(0,a); port = p; token = packed.substr(b+1);
+      } else {
+        host = prefs.getString("host","").c_str(); token = prefs.getString("token","").c_str();
+      }
+      prefs.end();
+    }
+    if (Storage.exists(configPath)) {
+      selected = 4; detail = true; status = "TXT trovato: importazione";
+      connectGateway(false);
+    }
     requestUpdate();
   }
   void onExit() override { WiFi.mode(WIFI_OFF); Activity::onExit(); }
@@ -248,7 +339,7 @@ class SecondBrainActivity final : public Activity {
     const auto& metrics = UITheme::getInstance().getMetrics();
     const auto w = renderer.getScreenWidth(), h = renderer.getScreenHeight();
     renderer.clearScreen();
-    const std::string header = agentDetail && !agents.empty() ? agents[agentIndex] : "Secondo Cervello 0.4";
+    const std::string header = agentDetail && !agents.empty() ? agents[agentIndex] : "Secondo Cervello 0.4.1";
     GUI.drawHeader(renderer, Rect{0,metrics.topPadding,w,metrics.headerHeight},header.c_str(),nullptr,false);
     const int top = metrics.topPadding+metrics.headerHeight+metrics.verticalSpacing;
     const Rect area{0,top,w,h-top-metrics.buttonHintsHeight};
