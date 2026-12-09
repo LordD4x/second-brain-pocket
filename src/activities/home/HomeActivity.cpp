@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#include <esp_random.h>
 #include <mbedtls/gcm.h>
 #include <mbedtls/md.h>
 #include "activities/network/WifiSelectionActivity.h"
@@ -61,10 +62,11 @@ class SecondBrainActivity final : public Activity {
     }
     return true;
   }
-  bool crypt(bool decrypt, const std::vector<unsigned char>& nonce, const std::vector<unsigned char>& in,
+  bool crypt(bool decrypt, const std::vector<unsigned char>& nonce, const std::vector<unsigned char>& challenge, const std::vector<unsigned char>& in,
              std::vector<unsigned char>& out) {
     const std::string material = std::string(decrypt ? "pocket4-tx:" : "pocket4-rx:") + token;
-    const std::string aad = decrypt ? "pocket4-response" : "pocket4-request";
+    std::string aad = decrypt ? "pocket4-response" : "pocket4-request";
+    aad.append(challenge.begin(), challenge.end());
     unsigned char key[32];
     if (mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
         reinterpret_cast<const unsigned char*>(material.data()), material.size(), key) != 0) return false;
@@ -100,19 +102,20 @@ class SecondBrainActivity final : public Activity {
     std::string challenge;
     if (code == 200 && http.getSize() == 24) challenge = http.getString().c_str();
     http.end();
-    std::vector<unsigned char> nonce, encrypted, decoded;
-    if (!unhex(challenge, nonce) || nonce.size() != 12 ||
-        !crypt(false, nonce, std::vector<unsigned char>(query.begin(), query.end()), encrypted)) {
+    std::vector<unsigned char> nonce(12), challengeBytes, encrypted, decoded;
+    esp_fill_random(nonce.data(), nonce.size());
+    if (!unhex(challenge, challengeBytes) || challengeBytes.size() != 12 ||
+        !crypt(false, nonce, challengeBytes, std::vector<unsigned char>(query.begin(), query.end()), encrypted)) {
       status = "Challenge non valido"; return false;
     }
-    const std::string payload = challenge + hex(encrypted.data(), encrypted.size());
+    const std::string payload = challenge + hex(nonce.data(), nonce.size()) + hex(encrypted.data(), encrypted.size());
     if (!http.begin(client, base + "/rpc")) { status = "Errore RPC"; return false; }
     http.addHeader("Content-Type", "text/plain");
     code = http.POST(String(payload.c_str()));
     std::string body;
     if (code == 200 && http.getSize() >= 32 && http.getSize() <= 8000) body = http.getString().c_str();
     http.end();
-    if (!unhex(body, encrypted) || !crypt(true, nonce, encrypted, decoded)) {
+    if (!unhex(body, encrypted) || !crypt(true, nonce, challengeBytes, encrypted, decoded)) {
       status = "Autenticazione fallita"; return false;
     }
     answer.assign(decoded.begin(), decoded.end());
