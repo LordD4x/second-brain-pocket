@@ -86,22 +86,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, b"")
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 56 <= size <= 2200:
+            if not 80 <= size <= 2200:
                 raise ValueError()
             raw = bytes.fromhex(self.rfile.read(size).decode("ascii"))
-            nonce, encrypted = raw[:12], raw[12:]
+            challenge, nonce, encrypted = raw[:12], raw[12:24], raw[24:]
             with self.server.lock:
-                issued = self.server.challenges.pop(nonce, None)
+                issued = self.server.challenges.pop(challenge, None)
             if issued is None or time.monotonic()-issued >= 30:
                 raise ValueError()
-            clear = self.server.rx.decrypt(nonce, encrypted, b"pocket4-request").decode("utf-8")
+            clear = self.server.rx.decrypt(nonce, encrypted, b"pocket4-request" + challenge).decode("utf-8")
         except (ValueError, InvalidTag, UnicodeError, OSError):
             return self.reply(401, b"")
         try:
             answer = self.dispatch(clear)
         except (OSError, ValueError):
             answer = "ERR Registro non disponibile"
-        body = self.server.tx.encrypt(nonce, answer.encode("utf-8"), b"pocket4-response").hex().encode()
+        body = self.server.tx.encrypt(nonce, answer.encode("utf-8"), b"pocket4-response" + challenge).hex().encode()
         self.reply(200, body)
     def dispatch(self, clear):
         if clear == "health":
