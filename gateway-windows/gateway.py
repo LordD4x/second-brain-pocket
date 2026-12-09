@@ -140,8 +140,10 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--bind", required=True)
-    parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("--claude", required=True, type=Path, help="Absolute path to native Claude executable")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--export-config", type=Path, help="Write secondbrain.txt to this directory and exit")
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--claude", type=Path, help="Absolute path to native Claude executable")
     args = parser.parse_args()
     ip = ipaddress.IPv4Address(args.bind)
     if not any(ip in ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
@@ -149,17 +151,31 @@ if __name__ == "__main__":
     token = os.environ.get("POCKET_TOKEN", "")
     if not re.fullmatch(r"[a-fA-F0-9]{32}", token):
         parser.error("Set POCKET_TOKEN to a random 32-character hexadecimal token")
+    if not 1 <= args.port <= 65535:
+        parser.error("Port must be between 1 and 65535")
+    if args.export_config is not None:
+        target = args.export_config / "secondbrain.txt"
+        try:
+            # Exclusive create: never overwrite an existing provisioning file.
+            with target.open("x", encoding="ascii", newline="\n") as out:
+                out.write(f"[GATEWAY]\nIP={ip}\nPORT={args.port}\nTOKEN={token}\n")
+        except OSError as exc:
+            parser.error(f"Cannot create configuration: {exc}")
+        print(f"Configuration created: {target}", flush=True)
+        raise SystemExit(0)
+    if args.root is None or args.claude is None:
+        parser.error("--root and --claude are required when running the gateway")
     root = args.root.resolve()
     claude = args.claude.resolve()
     if not directory(root) or not claude.is_file() or (os.name == "nt" and claude.suffix.lower() != ".exe"):
         parser.error("Invalid project root or native Claude executable")
     import tempfile
-    with tempfile.TemporaryDirectory(prefix="pocket-") as workdir, ThreadingHTTPServer((str(ip), 8765), Handler) as server:
+    with tempfile.TemporaryDirectory(prefix="pocket-") as workdir, ThreadingHTTPServer((str(ip), args.port), Handler) as server:
         server.root, server.claude, server.workdir = root, claude, workdir
         server.rx = AESGCM(key(token, "pocket4-rx:"))
         server.tx = AESGCM(key(token, "pocket4-tx:"))
         server.lock, server.challenges, server.jobs, server.busy = threading.Lock(), {}, {}, False
-        print(f"Encrypted Pocket gateway: {ip}:8765", flush=True)
+        print(f"Encrypted Pocket gateway: {ip}:{args.port}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
